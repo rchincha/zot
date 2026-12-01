@@ -2,6 +2,7 @@ package meta
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -265,13 +266,59 @@ func OnUpdateManifestDigestTags(ctx context.Context, repo string, tags []string,
 	return nil
 }
 
+// findRecordedSignature returns the signed manifest and signature type of digest if repo's metadata
+// records it as a signature. A repo without metadata records none. Any other lookup error is
+// returned: the caller cannot tell whether digest is a signature, and guessing "no" would let the
+// delete succeed while the signature stays recorded and charged.
+func findRecordedSignature(metaDB mTypes.MetaDB, repo string, digest godigest.Digest,
+) (godigest.Digest, string, bool, error) {
+	// Consistent: a signature pushed just before this delete must be found, or the delete takes the
+	// ordinary-reference path and leaves it recorded and charged.
+	repoMeta, err := metaDB.GetRepoMeta(mTypes.WithConsistentRead(context.Background()), repo)
+	if err != nil {
+		if errors.Is(err, zerr.ErrRepoMetaNotFound) {
+			return "", "", false, nil
+		}
+
+		return "", "", false, err
+	}
+
+	for signedDigest, manifestSignatures := range repoMeta.Signatures {
+		for sigType, signatures := range manifestSignatures {
+			for _, signature := range signatures {
+				if signature.SignatureManifestDigest == digest.String() {
+					return godigest.Digest(signedDigest), sigType, true, nil
+				}
+			}
+		}
+	}
+
+	return "", "", false, nil
+}
+
 // OnDeleteManifest is called when a manifest is deleted. It updates metadb according to the type
 // of image pushed(normal images, signatures, etc.). In case of any errors, it makes sure to keep
 // consistency between metadb and the image store.
 func OnDeleteManifest(repo, reference, mediaType string, digest godigest.Digest, manifestBlob []byte,
 	storeController storage.StoreController, metaDB mTypes.MetaDB, log log.Logger,
 ) error {
+	return OnDeleteManifestWithTags(repo, reference, mediaType, digest, manifestBlob, nil, storeController, metaDB,
+		log)
+}
+
+// OnDeleteManifestWithTags is OnDeleteManifest for a delete by digest that removed the manifest
+// from the image store under tags: a restore after a MetaDB failure puts those tags back too, so
+// the store again serves what MetaDB still lists. The caller reads them from the store before the
+// delete; tags is ignored when reference is a tag.
+func OnDeleteManifestWithTags(repo, reference, mediaType string, digest godigest.Digest, manifestBlob []byte,
+	tags []string, storeController storage.StoreController, metaDB mTypes.MetaDB, log log.Logger,
+) error {
 	imgStore := storeController.GetImageStore(repo)
+
+	var restoreTags []string
+	if zcommon.IsDigest(reference) {
+		restoreTags = tags
+	}
 
 	isSignature, signatureType, signedManifestDigest, err := storage.CheckIsImageSignature(repo, manifestBlob,
 		reference)
@@ -281,9 +328,111 @@ func OnDeleteManifest(repo, reference, mediaType string, digest godigest.Digest,
 		return err
 	}
 
+	// restoreManifest puts the deleted manifest back in the image store after a MetaDB failure, so
+	// the two stay consistent, and reports the delete as failed.
+	restoreManifest := func(metaErr error) error {
+		log.Info().Str("component", "metadb").Msg("restoring image store")
+
+		// restore image store, with the tags a delete by digest removed
+		_, _, err := imgStore.PutImageManifest(context.Background(), repo, reference, mediaType, manifestBlob,
+			restoreTags)
+		if err != nil {
+			log.Error().Err(err).Str("component", "metadb").
+				Msg("failed to restore manifest to image store, database is not consistent")
+		}
+
+		log.Info().Str("tag", reference).Str("repository", repo).Str("component", "metadb").
+			Msg("failed to delete image meta for tag in repo")
+
+		return fmt.Errorf("%w: %w", zerr.ErrManifestRestoreAttempted, metaErr)
+	}
+
+	// removeReferences drops the tags of digest from MetaDB, restoring the manifest on failure.
+	removeReferences := func() error {
+		if metaErr := metaDB.RemoveRepoReference(repo, reference, digest); metaErr != nil {
+			return restoreManifest(metaErr)
+		}
+
+		return nil
+	}
+
+	// recordedSignature is set when a delete by digest is found to be a tag-form signature.
+	recordedSignature := false
+
+	if !isSignature && zcommon.IsDigest(reference) {
+		// A tag-form cosign signature ("sha256-<digest>.sig") is only recognizable by its tag, which
+		// a delete by digest does not carry. Its metadata has no ImageMeta record either, so
+		// RemoveRepoReference would leave it behind, still listed and still counted toward
+		// maxRepoBytes. Find it among the recorded signatures instead.
+		subject, sigType, found, lookupErr := findRecordedSignature(metaDB, repo, digest)
+		if lookupErr != nil {
+			log.Error().Err(lookupErr).Str("repository", repo).Str("digest", digest.String()).
+				Str("component", "metadb").Msg("failed to look up recorded signatures")
+
+			return restoreManifest(lookupErr)
+		}
+
+		if found {
+			isSignature, signatureType, signedManifestDigest = true, sigType, subject
+			recordedSignature = true
+		}
+	}
+
 	var metaErr error
 
-	if isSignature {
+	// Removing a tag leaves the manifest in storage (untagged when it was the last tag). One with a
+	// subject is a referrer, and GC keeps it while the subject exists, so it must stay recorded,
+	// and charged to maxRepoBytes, until it is deleted by digest. Tag-form cosign signatures have
+	// no subject: once untagged they are no longer signatures and GC removes them, so they go.
+	keepSignature := false
+
+	if isSignature && !zcommon.IsDigest(reference) && manifestHasSubject(manifestBlob) {
+		// Recognized from the manifest itself (notation, or cosign as a referrer), it stays a
+		// signature without the tag.
+		keepSignature, _, _, err = storage.CheckIsImageSignature(repo, manifestBlob, digest.String())
+		if err != nil {
+			return restoreManifest(err)
+		}
+
+		if !keepSignature {
+			// A signature only by its "sha256-<digest>.sig" tag: without the tag it is a plain
+			// referrer. Record it as one before dropping the signature below, so it is never left
+			// uncharged; on failure MetaDB is unchanged and the store gets the tag back.
+			if _, err := SetImageMetaFromInput(context.Background(), repo, digest.String(), mediaType, digest,
+				manifestBlob, imgStore, metaDB, log); err != nil {
+				return restoreManifest(err)
+			}
+		}
+	}
+
+	if keepSignature {
+		// Kept under its legacy "sha256-<digest>.sig" tag, a cosign signature sits in slot 0, which
+		// the next .sig push overwrites. Record it as a non-legacy signature: that moves it out of
+		// slot 0 in one MetaDB update. On failure MetaDB is unchanged and the store gets the tag back.
+		if signatureType == storage.CosignType && zcommon.IsCosignSignature(reference) {
+			if err := metaDB.AddManifestSignature(repo, signedManifestDigest, mTypes.SignatureMetadata{
+				SignatureType:   signatureType,
+				SignatureDigest: digest.String(),
+			}); err != nil {
+				return restoreManifest(err)
+			}
+		}
+
+		log.Debug().Str("repository", repo).Str("reference", reference).Str("component", "metadb").
+			Msg("tag of a signature removed, keeping the signature recorded")
+	} else if isSignature {
+		// The same manifest may also be pushed under ordinary tags. The digest delete removed it
+		// from the index under all of them, so drop those tags too or their blobs stay charged.
+		// This must run before DeleteSignature: on failure removeReferences restores the manifest
+		// in the store, and that restore is only consistent while the signature is still recorded
+		// on its subject. The two touch different keys (the signature's own tags vs
+		// Signatures[subject]), so the order does not change the end state on success.
+		if recordedSignature {
+			if err := removeReferences(); err != nil {
+				return err
+			}
+		}
+
 		metaErr = metaDB.DeleteSignature(repo, signedManifestDigest, mTypes.SignatureMetadata{
 			SignatureDigest: digest.String(),
 			SignatureType:   signatureType,
@@ -301,23 +450,8 @@ func OnDeleteManifest(repo, reference, mediaType string, digest godigest.Digest,
 			log.Error().Err(metaErr).Str("tag", reference).Str("repository", repo).Str("component", "metadb").
 				Msg("failed to delete signature meta")
 		}
-	} else {
-		metaErr = metaDB.RemoveRepoReference(repo, reference, digest)
-		if metaErr != nil {
-			log.Info().Str("component", "metadb").Msg("restoring image store")
-
-			// restore image store
-			_, _, err := imgStore.PutImageManifest(context.Background(), repo, reference, mediaType, manifestBlob, nil)
-			if err != nil {
-				log.Error().Err(err).Str("component", "metadb").
-					Msg("failed to restore manifest to image store, database is not consistent")
-			}
-
-			log.Info().Str("tag", reference).Str("repository", repo).Str("component", "metadb").
-				Msg("failed to delete image meta for tag in repo")
-
-			return fmt.Errorf("%w: %w", zerr.ErrManifestRestoreAttempted, metaErr)
-		}
+	} else if err := removeReferences(); err != nil {
+		return err
 	}
 
 	// The store delete has already gone through even when signature meta cleanup failed, so the
@@ -410,4 +544,17 @@ func OnGetManifest(name, reference, mediaType string, body []byte,
 	}
 
 	return nil
+}
+
+// manifestHasSubject reports whether manifestBlob is a manifest with a subject, i.e. a referrer.
+func manifestHasSubject(manifestBlob []byte) bool {
+	var manifest struct {
+		Subject *v1.Descriptor `json:"subject,omitempty"`
+	}
+
+	if err := json.Unmarshal(manifestBlob, &manifest); err != nil {
+		return false
+	}
+
+	return manifest.Subject != nil
 }

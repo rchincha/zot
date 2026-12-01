@@ -1084,6 +1084,22 @@ func (rh *RouteHandler) DeleteManifest(response http.ResponseWriter, request *ht
 
 	ctx := events.WithEventContext(request.Context(), eventContextFromRequest(request))
 
+	// A delete by digest removes every tag of the manifest from the store. Read them first, so a
+	// MetaDB failure afterwards can restore the manifest under them (see OnDeleteManifestWithTags).
+	// The tags only serve that rollback, so failing to read them does not block the delete: the
+	// rollback then restores the manifest untagged, as before.
+	var deletedTags []string
+
+	if rh.c.MetaDB != nil && zcommon.IsDigest(reference) {
+		tags, tagsErr := manifestTagsInIndex(imgStore, name, manifestDigest)
+		if tagsErr != nil {
+			rh.c.Log.Warn().Err(tagsErr).Str("repository", name).Str("reference", reference).
+				Msg("failed to read the tags of the manifest to delete, a rollback would not restore them")
+		} else {
+			deletedTags = tags
+		}
+	}
+
 	err = imgStore.DeleteImageManifest(ctx, name, reference, detectCollision)
 	cleanupCommitted := errors.Is(err, zerr.ErrManifestBlobCleanup)
 	if err != nil && !cleanupCommitted { //nolint: dupl
@@ -1128,7 +1144,7 @@ func (rh *RouteHandler) DeleteManifest(response http.ResponseWriter, request *ht
 	}
 
 	if rh.c.MetaDB != nil {
-		err := meta.OnDeleteManifest(name, reference, mediaType, manifestDigest, manifestBlob,
+		err := meta.OnDeleteManifestWithTags(name, reference, mediaType, manifestDigest, manifestBlob, deletedTags,
 			rh.c.StoreController, rh.c.MetaDB, rh.c.Log)
 		if err != nil {
 			// The image store manifest may have been restored (or restore may itself have
@@ -1144,6 +1160,39 @@ func (rh *RouteHandler) DeleteManifest(response http.ResponseWriter, request *ht
 	}
 
 	response.WriteHeader(http.StatusAccepted)
+}
+
+// manifestTagsInIndex returns the tags under which the repository's index lists digest. The index is
+// read under the store's repo lock (GetIndexContent requires it): the repo mutation lock DeleteManifest
+// holds does not serialize GC or other storage-level index updates.
+func manifestTagsInIndex(imgStore storageTypes.ImageStore, repo string, digest godigest.Digest) ([]string, error) {
+	var indexContent []byte
+
+	err := imgStore.WithRepoReadLock(repo, func() error {
+		var readErr error
+
+		indexContent, readErr = imgStore.GetIndexContent(repo)
+
+		return readErr
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var index ispec.Index
+	if err := json.Unmarshal(indexContent, &index); err != nil {
+		return nil, err
+	}
+
+	tags := []string{}
+
+	for _, descriptor := range index.Manifests {
+		if tag, ok := descriptor.Annotations[ispec.AnnotationRefName]; ok && descriptor.Digest == digest {
+			tags = append(tags, tag)
+		}
+	}
+
+	return tags, nil
 }
 
 // shouldCheckMountSourceAccess reports whether dedupe mount must verify the

@@ -15,10 +15,12 @@ import (
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/smithy-go/middleware"
 	guuid "github.com/gofrs/uuid"
 	. "github.com/smartystreets/goconvey/convey"
 
 	"zotregistry.dev/zot/v2/pkg/log"
+	mTypes "zotregistry.dev/zot/v2/pkg/meta/types"
 	"zotregistry.dev/zot/v2/pkg/meta/version"
 	tskip "zotregistry.dev/zot/v2/pkg/test/skip"
 )
@@ -502,4 +504,47 @@ func setVersion(client *dynamodb.Client, versionTablename string, versionValue s
 	})
 
 	return err
+}
+
+// TestGetRepoMetaHonorsConsistentRead checks GetRepoMeta asks DynamoDB for a strongly consistent read
+// only when the context requests one (mTypes.WithConsistentRead). The request is recorded and failed
+// before it is sent, so no DynamoDB is needed.
+func TestGetRepoMetaHonorsConsistentRead(t *testing.T) {
+	errStop := errors.New("request recorded")
+
+	var consistent []bool
+
+	record := func(stack *middleware.Stack) error {
+		return stack.Initialize.Add(middleware.InitializeMiddlewareFunc("recordGetItem",
+			func(ctx context.Context, in middleware.InitializeInput, next middleware.InitializeHandler,
+			) (middleware.InitializeOutput, middleware.Metadata, error) {
+				if input, ok := in.Parameters.(*dynamodb.GetItemInput); ok {
+					consistent = append(consistent, aws.ToBool(input.ConsistentRead))
+				}
+
+				return middleware.InitializeOutput{}, middleware.Metadata{}, errStop
+			}), middleware.Before)
+	}
+
+	dwr := &DynamoDB{
+		Client: dynamodb.New(dynamodb.Options{
+			Region:     "us-east-2",
+			APIOptions: []func(*middleware.Stack) error{record},
+		}),
+		RepoMetaTablename: "RepoMetadataTable",
+	}
+
+	_, err := dwr.GetRepoMeta(context.Background(), "repo")
+	if !errors.Is(err, errStop) {
+		t.Fatalf("expected the recorded request to fail, got %v", err)
+	}
+
+	_, err = dwr.GetRepoMeta(mTypes.WithConsistentRead(context.Background()), "repo")
+	if !errors.Is(err, errStop) {
+		t.Fatalf("expected the recorded request to fail, got %v", err)
+	}
+
+	if len(consistent) != 2 || consistent[0] || !consistent[1] {
+		t.Fatalf("expected an eventual then a consistent read, got %v", consistent)
+	}
 }
