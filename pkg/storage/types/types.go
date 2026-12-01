@@ -83,6 +83,12 @@ type ImageStore interface { //nolint:interfacebloat
 	PutBlobChunk(ctx context.Context, repo, uuid string, from, to int64, body io.Reader) (int64, error)
 	BlobUploadInfo(repo, uuid string) (int64, error)
 	FinishBlobUpload(repo, uuid string, body io.Reader, digest godigest.Digest) error
+	// FinishBlobUploadWithSize is FinishBlobUpload for a caller that checked the upload at size: once
+	// the session is sealed (no writer active, none admitted), a session of another size is not
+	// committed and ErrUploadSizeChanged is returned. The caller may hold a lock other requests need,
+	// so a session another request is writing to is not waited for: it stays open and
+	// ErrUploadSizeChanged is returned too. A negative size skips both (FinishBlobUpload).
+	FinishBlobUploadWithSize(repo, uuid string, body io.Reader, digest godigest.Digest, size int64) error
 	FullBlobUpload(ctx context.Context, repo string, body io.Reader, digest godigest.Digest) (string, int64, error)
 	DedupeBlob(src string, dstDigest godigest.Digest, dstRepo, dst string) error
 	DeleteBlobUpload(repo, uuid string) error

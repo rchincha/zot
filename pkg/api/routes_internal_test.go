@@ -680,33 +680,52 @@ func TestBlobUploadHandlersEnforceAndSkipByteQuota(t *testing.T) {
 		require.Equal(t, int32(0), finishCalls.Load())
 	})
 
-	t.Run("complete-after-PATCH with Content-Length 0 skips blob quota", func(t *testing.T) {
+	// With no size in the request, the finish checks the session size once all bytes are in.
+	// streamedBody, when not nil, is sent as a streamed final chunk (a body without length headers).
+	completeAfterPatch := func(t *testing.T, uploadSize int64, uploadErr, quotaErr error, streamedBody []byte,
+	) (*httptest.ResponseRecorder, []int64, int32, int32) {
+		t.Helper()
+
 		var (
-			quotaCalls  atomic.Int32
+			quotaSizes  []int64
 			finishCalls atomic.Int32
+			deleteCalls atomic.Int32
 		)
 
 		controller := &Controller{
 			Config: func() *config.Config {
 				conf := config.New()
-				conf.Storage.MaxRepoBytes = 1
+				conf.Storage.MaxRepoBytes = 1 << 20
 
 				return conf
 			}(),
 			Log: log.NewTestLogger(),
 			MetaDB: mocks.MetaDBMock{
-				GetRepoSizeWithBlobCandidateFn: func(context.Context, string, godigest.Digest, int64) (
+				GetRepoSizeWithBlobCandidateFn: func(_ context.Context, _ string, _ godigest.Digest, size int64) (
 					int64, int64, error,
 				) {
-					quotaCalls.Add(1)
+					quotaSizes = append(quotaSizes, size)
 
-					return 0, 0, nil
+					return 0, size, quotaErr
 				},
 			},
 			StoreController: storage.StoreController{
 				DefaultStore: mocks.MockedImageStore{
+					GetBlobUploadFn: func(string, string) (int64, error) {
+						return uploadSize, uploadErr
+					},
+					PutBlobChunkStreamedFn: func(_ context.Context, _, _ string, body io.Reader) (int64, error) {
+						n, err := io.Copy(io.Discard, body)
+
+						return n, err
+					},
 					FinishBlobUploadFn: func(string, string, io.Reader, godigest.Digest) error {
 						finishCalls.Add(1)
+
+						return nil
+					},
+					DeleteBlobUploadFn: func(string, string) error {
+						deleteCalls.Add(1)
 
 						return nil
 					},
@@ -719,14 +738,101 @@ func TestBlobUploadHandlersEnforceAndSkipByteQuota(t *testing.T) {
 			"/v2/repo/blobs/uploads/sess?digest="+digest.String(), http.NoBody)
 		request.Header.Set("Content-Length", "0")
 		request.ContentLength = 0
+
+		if streamedBody != nil {
+			request = httptest.NewRequest(http.MethodPut,
+				"/v2/repo/blobs/uploads/sess?digest="+digest.String(), bytes.NewReader(streamedBody))
+			request.ContentLength = -1
+		}
+
 		request = mux.SetURLVars(request, map[string]string{"name": "repo", "session_id": "sess"})
 		response := httptest.NewRecorder()
 
 		handler.UpdateBlobUpload(response, request)
 
+		return response, quotaSizes, finishCalls.Load(), deleteCalls.Load()
+	}
+
+	t.Run("complete-after-PATCH with Content-Length 0 checks the session size", func(t *testing.T) {
+		response, quotaSizes, finishes, deletes := completeAfterPatch(t, 7, nil, nil, nil)
+
 		require.Equal(t, http.StatusCreated, response.Code)
-		require.Equal(t, int32(0), quotaCalls.Load())
-		require.Equal(t, int32(1), finishCalls.Load())
+		require.Equal(t, []int64{7}, quotaSizes)
+		require.Equal(t, int32(1), finishes)
+		require.Equal(t, int32(0), deletes)
+	})
+
+	t.Run("complete-after-PATCH of a recorded digest at another size is rejected", func(t *testing.T) {
+		mismatch := zerr.NewError(zerr.ErrRecordedBlobSizeMismatch).AddDetail("recorded", "1")
+		response, _, finishes, deletes := completeAfterPatch(t, 7, nil, mismatch, nil)
+
+		require.Equal(t, http.StatusBadRequest, response.Code)
+		require.Contains(t, response.Body.String(), "SIZE_INVALID")
+		require.Equal(t, int32(0), finishes)
+		require.Equal(t, int32(1), deletes)
+	})
+
+	t.Run("complete-after-PATCH fails closed when the session size cannot be read", func(t *testing.T) {
+		sessionErr := errors.New("session size unavailable")
+		response, quotaSizes, finishes, deletes := completeAfterPatch(t, 0, sessionErr, nil, nil)
+
+		require.Equal(t, http.StatusServiceUnavailable, response.Code)
+		require.Empty(t, quotaSizes)
+		require.Equal(t, int32(0), finishes)
+		require.Equal(t, int32(0), deletes)
+
+		response, _, finishes, _ = completeAfterPatch(t, 0, zerr.ErrUploadNotFound, nil, nil)
+
+		require.Equal(t, http.StatusNotFound, response.Code)
+		require.Equal(t, int32(0), finishes)
+	})
+
+	t.Run("complete-after-PATCH keeps its session on a transient quota failure", func(t *testing.T) {
+		// Nothing was appended, so the same request can be retried once MetaDB recovers.
+		response, _, finishes, deletes := completeAfterPatch(t, 7, nil, errors.New("metadb unavailable"), nil)
+
+		require.Equal(t, http.StatusServiceUnavailable, response.Code)
+		require.Equal(t, int32(0), finishes)
+		require.Equal(t, int32(0), deletes)
+	})
+
+	t.Run("streamed final chunk drops its session on a transient quota failure", func(t *testing.T) {
+		// The chunk is already appended and cannot be taken back: a retry of the same PUT would
+		// append it again, so the session goes and the retry gets BLOB_UPLOAD_UNKNOWN.
+		chunk := []byte("final chunk")
+
+		response, quotaSizes, finishes, deletes := completeAfterPatch(t, 7, nil, errors.New("metadb unavailable"),
+			chunk)
+
+		require.Equal(t, http.StatusServiceUnavailable, response.Code)
+		require.Equal(t, []int64{7}, quotaSizes)
+		require.Equal(t, int32(0), finishes)
+		require.Equal(t, int32(1), deletes)
+
+		response, quotaSizes, finishes, deletes = completeAfterPatch(t, 0, errors.New("session size unavailable"),
+			nil, chunk)
+
+		require.Equal(t, http.StatusServiceUnavailable, response.Code)
+		require.Empty(t, quotaSizes)
+		require.Equal(t, int32(0), finishes)
+		require.Equal(t, int32(1), deletes)
+	})
+
+	t.Run("empty streamed final chunk keeps its session on a transient quota failure", func(t *testing.T) {
+		response, _, finishes, deletes := completeAfterPatch(t, 7, nil, errors.New("metadb unavailable"), []byte{})
+
+		require.Equal(t, http.StatusServiceUnavailable, response.Code)
+		require.Equal(t, int32(0), finishes)
+		require.Equal(t, int32(0), deletes)
+	})
+
+	t.Run("streamed final chunk within quota finishes", func(t *testing.T) {
+		response, quotaSizes, finishes, deletes := completeAfterPatch(t, 7, nil, nil, []byte("final chunk"))
+
+		require.Equal(t, http.StatusCreated, response.Code)
+		require.Equal(t, []int64{7}, quotaSizes)
+		require.Equal(t, int32(1), finishes)
+		require.Equal(t, int32(0), deletes)
 	})
 
 	t.Run("mount skips blob quota", func(t *testing.T) {
@@ -1530,6 +1636,472 @@ func TestResolveBlobPresenceUserMayMountError(t *testing.T) {
 	require.Error(t, err)
 	require.False(t, ok)
 	require.Equal(t, int64(-1), size)
+}
+
+// TestBlobCommitHoldsRepoMutationLock checks that a blob is committed (finish, monolithic upload,
+// mount or hydrating link) under the repo mutation lock its quota check ran under, so a manifest
+// PUT, which holds the same lock, cannot record a smaller size for the digest in between. The lock
+// must not be held while a monolithic body is read.
+func TestBlobCommitHoldsRepoMutationLock(t *testing.T) {
+	digest := godigest.FromString("commit-under-lock")
+
+	newHandler := func(store mocks.MockedImageStore, metaDB mocks.MetaDBMock) *RouteHandler {
+		conf := config.New()
+		conf.Storage.MaxRepoBytes = 1 << 20
+
+		return &RouteHandler{c: &Controller{
+			Config:          conf,
+			Log:             log.NewTestLogger(),
+			MetaDB:          metaDB,
+			StoreController: storage.StoreController{DefaultStore: store},
+		}}
+	}
+
+	// lockHeld reports whether another goroutine is kept from taking the repo mutation lock.
+	lockHeld := func(handler *RouteHandler) bool {
+		acquired := make(chan struct{})
+
+		go func() {
+			release := handler.acquireRepoMutationLock("repo")
+			close(acquired)
+			release()
+		}()
+
+		select {
+		case <-acquired:
+			return false
+		case <-time.After(100 * time.Millisecond):
+			return true
+		}
+	}
+
+	quotaOK := mocks.MetaDBMock{
+		GetRepoSizeWithBlobCandidateFn: func(_ context.Context, _ string, _ godigest.Digest, size int64) (
+			int64, int64, error,
+		) {
+			return 0, size, nil
+		},
+		GetRecordedBlobSizeFn: func(context.Context, string, godigest.Digest) (int64, bool, error) {
+			return 0, false, nil
+		},
+	}
+
+	t.Run("upload finish", func(t *testing.T) {
+		var handler *RouteHandler
+
+		heldAtFinish := false
+		handler = newHandler(mocks.MockedImageStore{
+			GetBlobUploadFn: func(string, string) (int64, error) { return 7, nil },
+			FinishBlobUploadFn: func(string, string, io.Reader, godigest.Digest) error {
+				heldAtFinish = lockHeld(handler)
+
+				return nil
+			},
+		}, quotaOK)
+
+		request := httptest.NewRequest(http.MethodPut,
+			"/v2/repo/blobs/uploads/sess?digest="+digest.String(), http.NoBody)
+		request.Header.Set("Content-Length", "0")
+		request = mux.SetURLVars(request, map[string]string{"name": "repo", "session_id": "sess"})
+		response := httptest.NewRecorder()
+
+		handler.UpdateBlobUpload(response, request)
+
+		require.Equal(t, http.StatusCreated, response.Code)
+		require.True(t, heldAtFinish)
+	})
+
+	// Deleting the session waits for a PATCH still writing to it, so a failed finish does it only
+	// after releasing the lock (see TestUploadFinishRejectionDoesNotDropSessionUnderRepoLock).
+	t.Run("failed upload finish drops its session after releasing the lock", func(t *testing.T) {
+		var handler *RouteHandler
+
+		deleted, heldAtDelete := false, true
+		handler = newHandler(mocks.MockedImageStore{
+			GetBlobUploadFn: func(string, string) (int64, error) { return 7, nil },
+			FinishBlobUploadFn: func(string, string, io.Reader, godigest.Digest) error {
+				return errors.New("commit failed")
+			},
+			DeleteBlobUploadFn: func(string, string) error {
+				deleted, heldAtDelete = true, lockHeld(handler)
+
+				return nil
+			},
+		}, quotaOK)
+
+		request := httptest.NewRequest(http.MethodPut,
+			"/v2/repo/blobs/uploads/sess?digest="+digest.String(), http.NoBody)
+		request.Header.Set("Content-Length", "0")
+		request = mux.SetURLVars(request, map[string]string{"name": "repo", "session_id": "sess"})
+		response := httptest.NewRecorder()
+
+		handler.UpdateBlobUpload(response, request)
+
+		require.Equal(t, http.StatusInternalServerError, response.Code)
+		require.True(t, deleted)
+		require.False(t, heldAtDelete)
+	})
+
+	monolithic := func(t *testing.T, metaDB mocks.MetaDBMock) (*httptest.ResponseRecorder, bool, bool, error) {
+		t.Helper()
+
+		var (
+			handler        *RouteHandler
+			heldBeforeBody bool
+			heldAfterBody  bool
+			uploadErr      error
+		)
+
+		handler = newHandler(mocks.MockedImageStore{
+			FullBlobUploadFn: func(_ context.Context, _ string, body io.Reader, _ godigest.Digest) (string, int64, error) {
+				heldBeforeBody = lockHeld(handler)
+
+				n, err := io.Copy(io.Discard, body)
+				if err != nil {
+					uploadErr = err
+
+					return "", -1, err
+				}
+
+				heldAfterBody = lockHeld(handler)
+
+				return "sess", n, nil
+			},
+		}, metaDB)
+
+		content := []byte("monolithic")
+		request := httptest.NewRequest(http.MethodPost,
+			"/v2/repo/blobs/uploads/?digest="+digest.String(), bytes.NewReader(content))
+		request.Header.Set("Content-Type", constants.BinaryMediaType)
+		response := httptest.NewRecorder()
+
+		handler.createFullBlobUpload(context.Background(), response, request, handler.c.StoreController.DefaultStore,
+			"repo", []string{digest.String()}, "")
+
+		return response, heldBeforeBody, heldAfterBody, uploadErr
+	}
+
+	t.Run("monolithic upload", func(t *testing.T) {
+		response, heldBeforeBody, heldAfterBody, uploadErr := monolithic(t, quotaOK)
+
+		require.Equal(t, http.StatusCreated, response.Code)
+		require.NoError(t, uploadErr)
+		require.False(t, heldBeforeBody)
+		require.True(t, heldAfterBody)
+	})
+
+	t.Run("monolithic upload rejected by the check before commit", func(t *testing.T) {
+		calls := 0
+		metaDB := quotaOK
+		metaDB.GetRepoSizeWithBlobCandidateFn = func(_ context.Context, _ string, _ godigest.Digest, size int64) (
+			int64, int64, error,
+		) {
+			calls++
+			if calls == 1 {
+				return 0, size, nil
+			}
+
+			// a manifest recorded another size for the digest while the body was read
+			return 0, 0, zerr.NewError(zerr.ErrRecordedBlobSizeMismatch).AddDetail("recorded", "1")
+		}
+
+		response, _, _, uploadErr := monolithic(t, metaDB)
+
+		require.Equal(t, http.StatusBadRequest, response.Code)
+		require.Contains(t, response.Body.String(), "SIZE_INVALID")
+		require.ErrorIs(t, uploadErr, errBlobCommitRejected)
+		require.Equal(t, 2, calls)
+	})
+
+	t.Run("dedupe link for mount and hydration", func(t *testing.T) {
+		var handler *RouteHandler
+
+		heldAtLink := false
+		handler = newHandler(mocks.MockedImageStore{
+			CheckBlobWithSizeFn: func(context.Context, string, godigest.Digest, int64) (bool, int64, error) {
+				heldAtLink = lockHeld(handler)
+
+				return true, 7, nil
+			},
+		}, quotaOK)
+
+		linked, found, size, err := handler.linkBlobWithRecordedSize(context.Background(),
+			handler.c.StoreController.DefaultStore, "repo", digest)
+
+		require.NoError(t, err)
+		require.True(t, linked)
+		require.True(t, found)
+		require.Equal(t, int64(7), size)
+		require.True(t, heldAtLink)
+	})
+}
+
+// TestUploadFinishRejectsChunkAppendedAfterQuotaCheck covers a PATCH to the same session landing
+// between the final quota check and the finish: the repo mutation lock does not block it, so the
+// store compares the size again once the session is sealed and commits nothing on a change.
+func TestUploadFinishRejectsChunkAppendedAfterQuotaCheck(t *testing.T) {
+	ctx := context.Background()
+	store := local.NewImageStore(t.TempDir(), false, false, log.NewTestLogger(),
+		monitoring.NewNopMetricServer(), nil, nil, nil, nil)
+
+	content := bytes.Repeat([]byte("p"), 4096)
+	digest := godigest.FromBytes(content)
+
+	sessionID, err := store.NewBlobUpload(ctx, "repo", godigest.Canonical)
+	require.NoError(t, err)
+
+	_, err = store.PutBlobChunk(ctx, "repo", sessionID, 0, 0, bytes.NewReader(content[:1]))
+	require.NoError(t, err)
+
+	var checkedSizes []int64
+
+	conf := config.New()
+	conf.Storage.MaxRepoBytes = 1 << 20
+	handler := &RouteHandler{c: &Controller{
+		Config: conf,
+		Log:    log.NewTestLogger(),
+		MetaDB: mocks.MetaDBMock{
+			GetRepoSizeWithBlobCandidateFn: func(_ context.Context, _ string, _ godigest.Digest, size int64) (
+				int64, int64, error,
+			) {
+				checkedSizes = append(checkedSizes, size)
+
+				// the rest of the blob arrives by PATCH once the first check has passed
+				if len(checkedSizes) == 1 {
+					_, err := store.PutBlobChunk(ctx, "repo", sessionID, 1, int64(len(content))-1,
+						bytes.NewReader(content[1:]))
+					require.NoError(t, err)
+				}
+
+				return 0, size, nil
+			},
+		},
+		StoreController: storage.StoreController{DefaultStore: store},
+	}}
+
+	finish := func() *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPut,
+			"/v2/repo/blobs/uploads/"+sessionID+"?digest="+digest.String(), http.NoBody)
+		request.Header.Set("Content-Length", "0")
+		request = mux.SetURLVars(request, map[string]string{"name": "repo", "session_id": sessionID})
+		response := httptest.NewRecorder()
+
+		handler.UpdateBlobUpload(response, request)
+
+		return response
+	}
+
+	response := finish()
+	require.Equal(t, http.StatusRequestedRangeNotSatisfiable, response.Code)
+	require.Contains(t, response.Body.String(), "BLOB_UPLOAD_INVALID")
+
+	found, _, _, err := store.StatBlob("repo", digest)
+	require.False(t, found)
+	require.Error(t, err)
+
+	// The session is kept: a retried finish is checked at the size it now has, and commits.
+	size, err := store.GetBlobUpload("repo", sessionID)
+	require.NoError(t, err)
+	require.Equal(t, int64(len(content)), size)
+
+	response = finish()
+	require.Equal(t, http.StatusCreated, response.Code)
+	require.Equal(t, []int64{1, int64(len(content))}, checkedSizes)
+}
+
+// stallingReader returns its first byte, signals started, then blocks until release is closed.
+type stallingReader struct {
+	content []byte
+	offset  int
+	started chan struct{}
+	release chan struct{}
+}
+
+func (r *stallingReader) Read(buf []byte) (int, error) {
+	if r.offset == 0 {
+		close(r.started)
+	} else {
+		<-r.release
+	}
+
+	if r.offset >= len(r.content) {
+		return 0, io.EOF
+	}
+
+	n := copy(buf[:1], r.content[r.offset:])
+	if r.offset > 0 {
+		n = copy(buf, r.content[r.offset:])
+	}
+
+	r.offset += n
+
+	return n, nil
+}
+
+// TestUploadFinishDoesNotWaitForStalledPatchUnderRepoLock covers a quota-checked finish racing a PATCH
+// to the same session that stalls mid-body. The finish holds the repo mutation lock, so it must not
+// wait for that writer: it answers at once, leaving the session open, and frees the lock.
+func TestUploadFinishDoesNotWaitForStalledPatchUnderRepoLock(t *testing.T) {
+	ctx := context.Background()
+	store := local.NewImageStore(t.TempDir(), false, false, log.NewTestLogger(),
+		monitoring.NewNopMetricServer(), nil, nil, nil, nil)
+
+	content := bytes.Repeat([]byte("s"), 4096)
+	digest := godigest.FromBytes(content)
+
+	sessionID, err := store.NewBlobUpload(ctx, "repo", godigest.Canonical)
+	require.NoError(t, err)
+
+	conf := config.New()
+	conf.Storage.MaxRepoBytes = 1 << 20
+	handler := &RouteHandler{c: &Controller{
+		Config: conf,
+		Log:    log.NewTestLogger(),
+		MetaDB: mocks.MetaDBMock{
+			GetRepoSizeWithBlobCandidateFn: func(_ context.Context, _ string, _ godigest.Digest, size int64) (
+				int64, int64, error,
+			) {
+				return 0, size, nil
+			},
+		},
+		StoreController: storage.StoreController{DefaultStore: store},
+	}}
+
+	body := &stallingReader{content: content, started: make(chan struct{}), release: make(chan struct{})}
+	patchDone := make(chan error, 1)
+
+	go func() {
+		_, err := store.PutBlobChunk(ctx, "repo", sessionID, 0, int64(len(content))-1, body)
+		patchDone <- err
+	}()
+
+	<-body.started
+
+	finish := func() *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPut,
+			"/v2/repo/blobs/uploads/"+sessionID+"?digest="+digest.String(), http.NoBody)
+		request.Header.Set("Content-Length", "0")
+		request = mux.SetURLVars(request, map[string]string{"name": "repo", "session_id": sessionID})
+		response := httptest.NewRecorder()
+
+		handler.UpdateBlobUpload(response, request)
+
+		return response
+	}
+
+	finished := make(chan *httptest.ResponseRecorder, 1)
+
+	go func() { finished <- finish() }()
+
+	select {
+	case response := <-finished:
+		require.Equal(t, http.StatusRequestedRangeNotSatisfiable, response.Code)
+		require.Contains(t, response.Body.String(), "BLOB_UPLOAD_INVALID")
+	case <-time.After(5 * time.Second):
+		close(body.release)
+		t.Fatal("upload finish waited for the stalled PATCH")
+	}
+
+	// The repo lock is free while the PATCH is still stalled.
+	release := handler.acquireRepoMutationLock("repo")
+	release()
+
+	close(body.release)
+	require.NoError(t, <-patchDone)
+
+	// The session was kept: once the PATCH is in, a retried finish commits it.
+	response := finish()
+	require.Equal(t, http.StatusCreated, response.Code)
+
+	found, size, _, err := store.StatBlob("repo", digest)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, int64(len(content)), size)
+}
+
+// TestUploadFinishRejectionDoesNotDropSessionUnderRepoLock covers a quota-rejected finish whose
+// session a PATCH is still writing to. Deleting the session waits for that writer, so it must happen
+// after the repo mutation lock is released, or a stalled PATCH holds up every quota-gated mutation.
+func TestUploadFinishRejectionDoesNotDropSessionUnderRepoLock(t *testing.T) {
+	ctx := context.Background()
+	store := local.NewImageStore(t.TempDir(), false, false, log.NewTestLogger(),
+		monitoring.NewNopMetricServer(), nil, nil, nil, nil)
+
+	content := bytes.Repeat([]byte("r"), 4096)
+	digest := godigest.FromBytes(content)
+
+	sessionID, err := store.NewBlobUpload(ctx, "repo", godigest.Canonical)
+	require.NoError(t, err)
+
+	// checked is closed by the quota check, which the finish runs holding the repo lock.
+	checked := make(chan struct{})
+
+	conf := config.New()
+	conf.Storage.MaxRepoBytes = 1 << 20
+	handler := &RouteHandler{c: &Controller{
+		Config: conf,
+		Log:    log.NewTestLogger(),
+		MetaDB: mocks.MetaDBMock{
+			// the session does not fit
+			GetRepoSizeWithBlobCandidateFn: func(context.Context, string, godigest.Digest, int64) (int64, int64, error) {
+				close(checked)
+
+				return 0, 2 << 20, nil
+			},
+		},
+		StoreController: storage.StoreController{DefaultStore: store},
+	}}
+
+	body := &stallingReader{content: content, started: make(chan struct{}), release: make(chan struct{})}
+	patchDone := make(chan error, 1)
+
+	go func() {
+		_, err := store.PutBlobChunk(ctx, "repo", sessionID, 0, int64(len(content))-1, body)
+		patchDone <- err
+	}()
+
+	<-body.started
+
+	finished := make(chan *httptest.ResponseRecorder, 1)
+
+	go func() {
+		request := httptest.NewRequest(http.MethodPut,
+			"/v2/repo/blobs/uploads/"+sessionID+"?digest="+digest.String(), http.NoBody)
+		request.Header.Set("Content-Length", "0")
+		request = mux.SetURLVars(request, map[string]string{"name": "repo", "session_id": sessionID})
+		response := httptest.NewRecorder()
+
+		handler.UpdateBlobUpload(response, request)
+		finished <- response
+	}()
+
+	// While the rejected finish waits to drop the session, the repo lock is free.
+	<-checked
+
+	acquired := make(chan struct{})
+
+	go func() {
+		release := handler.acquireRepoMutationLock("repo")
+		close(acquired)
+		release()
+	}()
+
+	select {
+	case <-acquired:
+	case <-time.After(5 * time.Second):
+		close(body.release)
+		t.Fatal("the rejected finish held the repo lock while waiting for the stalled PATCH")
+	}
+
+	close(body.release)
+	<-patchDone
+
+	response := <-finished
+	require.Equal(t, http.StatusRequestEntityTooLarge, response.Code)
+
+	// The session was dropped once the PATCH let go of it.
+	_, err = store.GetBlobUpload("repo", sessionID)
+	require.ErrorIs(t, err, zerr.ErrUploadNotFound)
 }
 
 // TestDeleteManifestByDigestRollbackRestoresTags covers a delete by digest whose MetaDB update
